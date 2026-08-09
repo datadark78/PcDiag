@@ -22,7 +22,11 @@
 Set-StrictMode -Version Latest
 
 $LogPath = "$env:SystemRoot\Logs\Toolbox_Auditoria.log"
-$PublicDesktop = [Environment]::GetFolderPath('CommonDesktopDirectory')
+$PublicDesktop = [Environment]::GetFolderPath('Desktop')
+# Nota: usamos el escritorio del USUARIO ACTUAL (no CommonDesktopDirectory /
+# Escritorio Publico), porque escribir ahi requiere permisos que un usuario
+# normal puede no tener (ver: "Acceso denegado a C:\Users\Public\Desktop\...").
+# Las opciones de diagnostico no deberian requerir Administrador.
 
 # --- Consola ---
 if ($Host.Name -eq 'ConsoleHost') {
@@ -107,10 +111,25 @@ function Assert-Admin {
     Write-Centered 'Relanzar como Administrador ahora? (S/N)' 'Yellow'
     $k = Get-KeyPress
     if ($k -eq 'S' -or $k -eq 'Y') {
-        if ($PSCommandPath) {
-            Start-Process powershell.exe -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
+        # $PSCommandPath solo existe cuando corremos como .ps1. Si el script
+        # fue compilado a .exe (ps2exe), usamos la ruta del proceso actual
+        # para poder relanzarnos a nosotros mismos elevados en ambos casos.
+        $selfPath = $PSCommandPath
+        $isExe = $false
+        if (-not $selfPath) {
+            try {
+                $selfPath = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+                $isExe = $selfPath -match '\.exe$'
+            } catch { }
+        }
+        if ($selfPath) {
+            if ($isExe) {
+                Start-Process -FilePath $selfPath -Verb RunAs
+            } else {
+                Start-Process powershell.exe -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$selfPath`""
+            }
         } else {
-            Write-Centered '[!] Guarda este script como .ps1 local y ejecutalo desde ahi para poder elevar.' 'Red'
+            Write-Centered '[!] No se pudo determinar la ruta del script/ejecutable para elevar.' 'Red'
         }
     }
     return $false
@@ -141,6 +160,56 @@ function Test-RebootPending {
     $r2 = Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired'
     $r3 = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name 'PendingFileRenameOperations' -ErrorAction SilentlyContinue
     return ($r1 -or $r2 -or $null -ne $r3)
+}
+
+function Get-InventoryText {
+    <# Arma el texto del inventario con datos reales del equipo. #>
+    $cs   = Get-WmiCim 'Win32_ComputerSystem'
+    $bios = Get-WmiCim 'Win32_BIOS'
+    $os   = Get-WmiCim 'Win32_OperatingSystem'
+    $cpu  = Get-WmiCim 'Win32_Processor'
+    $ramGB = if ($cs) { [math]::Round($cs.TotalPhysicalMemory / 1GB, 1) } else { $null }
+
+    $discos = Get-WmiCim 'Win32_LogicalDisk' -Filter 'DriveType=3' | ForEach-Object {
+        $freeGB  = [math]::Round($_.FreeSpace / 1GB, 1)
+        $totalGB = [math]::Round($_.Size / 1GB, 1)
+        "  $($_.DeviceID)  $freeGB GB libres / $totalGB GB totales"
+    }
+
+    $red = @()
+    try {
+        if (Get-Command Get-NetAdapter -ErrorAction SilentlyContinue) {
+            $red = Get-NetAdapter | Where-Object Status -eq 'Up' | ForEach-Object {
+                $ip = (Get-NetIPAddress -InterfaceIndex $_.IfIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1).IPAddress
+                "  $($_.Name)  MAC: $($_.MacAddress)  IP: $ip"
+            }
+        }
+    } catch { }
+
+    $dominio = if ($cs -and $cs.PartOfDomain) { $cs.Domain } else { "Grupo de trabajo: $($cs.Workgroup)" }
+
+    @(
+        '=== INVENTARIO DE PC ==='
+        "Generado: $(Get-Date -Format 'dd/MM/yyyy HH:mm:ss')"
+        ''
+        "Equipo: $env:COMPUTERNAME"
+        "Fabricante / Modelo: $($cs.Manufacturer) $($cs.Model)"
+        "Numero de serie (BIOS): $($bios.SerialNumber)"
+        "Dominio / Grupo: $dominio"
+        "Usuario actual: $env:USERDOMAIN\$env:USERNAME"
+        ''
+        "Sistema Operativo: $($os.Caption) (Build $($os.BuildNumber))"
+        "Arquitectura: $($os.OSArchitecture)"
+        ''
+        "CPU: $($cpu.Name)"
+        "RAM Total: $ramGB GB"
+        ''
+        'Discos:'
+        $discos
+        ''
+        'Adaptadores de red activos:'
+        $red
+    )
 }
 
 function Show-Header {
@@ -251,13 +320,25 @@ function Menu-Diagnostico {
             '5' {
                 Show-Header
                 powercfg /batteryreport /output "$PublicDesktop\BatteryReport.html" | Out-Null
-                if (Test-Path "$PublicDesktop\BatteryReport.html") { Invoke-Item "$PublicDesktop\BatteryReport.html"; Write-Centered 'Listo / Completado con exito.' 'Green' }
+                if (Test-Path "$PublicDesktop\BatteryReport.html") {
+                    Invoke-Item "$PublicDesktop\BatteryReport.html"
+                    Write-Centered 'Listo / Completado con exito.' 'Green'
+                } else {
+                    Write-Centered '[!] No se pudo generar el reporte de bateria (¿equipo de escritorio sin bateria?).' 'Yellow'
+                }
                 Wait-KeyPress
             }
             '6' {
                 Show-Header
-                "Inventario de PC - $env:COMPUTERNAME - $(Get-Date)" | Out-File "$PublicDesktop\Inventario_$env:COMPUTERNAME.txt" -Encoding UTF8
-                Write-Centered 'Listo / Completado con exito.' 'Green'
+                Write-Centered 'Recolectando inventario...' 'Gray'
+                try {
+                    $texto = Get-InventoryText
+                    $texto | Out-File "$PublicDesktop\Inventario_$env:COMPUTERNAME.txt" -Encoding UTF8 -ErrorAction Stop
+                    Write-Centered 'Listo / Completado con exito.' 'Green'
+                    Write-Centered "Guardado en: $PublicDesktop\Inventario_$env:COMPUTERNAME.txt" 'Gray'
+                } catch {
+                    Write-Centered "[!] No se pudo guardar el inventario: $($_.Exception.Message)" 'Red'
+                }
                 Wait-KeyPress
             }
             '7' { Show-Header; if (Test-Path $LogPath) { Get-Content $LogPath -Tail 15 | ForEach-Object { Write-Centered $_ 'White' } }; Wait-KeyPress }
@@ -393,16 +474,21 @@ function Invoke-Mantenimiento {
     Invoke-Reparacion
 
     $reportPath = Join-Path $PublicDesktop 'Reporte_Mantenimiento.txt'
-    @(
-        '=== REPORTE DE MANTENIMIENTO ==='
-        'Toolbox Basico - By datadark78'
-        "Fecha: $(Get-Date -Format 'dd/MM/yyyy HH:mm:ss')"
-    ) | Out-File -FilePath $reportPath -Encoding UTF8
+    try {
+        @(
+            '=== REPORTE DE MANTENIMIENTO ==='
+            'Toolbox Basico - By datadark78'
+            "Fecha: $(Get-Date -Format 'dd/MM/yyyy HH:mm:ss')"
+        ) | Out-File -FilePath $reportPath -Encoding UTF8 -ErrorAction Stop
+    } catch {
+        Write-Centered "[!] No se pudo guardar el reporte: $($_.Exception.Message)" 'Red'
+        $reportPath = $null
+    }
 
     Write-ToolboxLog '--- FIN DE MANTENIMIENTO AUTOMATICO ---'
     Write-Centered ('-' * 70) 'Gray'
     Write-Centered '[OK] MANTENIMIENTO COMPLETADO CON EXITO' 'Green'
-    Write-Centered "Reporte guardado en: $reportPath" 'Cyan'
+    if ($reportPath) { Write-Centered "Reporte guardado en: $reportPath" 'Cyan' }
     Wait-KeyPress
 }
 
